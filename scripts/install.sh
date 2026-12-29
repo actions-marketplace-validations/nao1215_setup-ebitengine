@@ -72,6 +72,36 @@ is_true() {
   esac
 }
 
+# check_bool NAME VALUE: dies unless VALUE is a spelling is_true understands,
+# so a typo such as "ture" fails the step instead of silently meaning false.
+check_bool() {
+  local name="$1" value="$2"
+  case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in
+    true|yes|1|on|false|no|0|off|"") ;;
+    *) die "invalid value for ${name}: '${value}' (expected true or false)" ;;
+  esac
+}
+
+# validate_inputs: refuses inputs that would otherwise be misread.
+validate_inputs() {
+  check_bool dev "${INPUT_DEV:-}"
+  check_bool xvfb "${INPUT_XVFB:-}"
+  check_bool apt-update "${INPUT_APT_UPDATE:-}"
+
+  # extra-packages is handed to the package manager as arguments, so a word
+  # starting with "-" would be read as an option (--allow-unauthenticated,
+  # -o APT::...) rather than as a package.
+  local word
+  local -a words
+  # A multi-line YAML value spreads the names over lines; read sees one line.
+  read -r -a words <<<"$(printf '%s' "${INPUT_EXTRA_PACKAGES:-}" | tr -s '[:space:]' ' ')"
+  for word in ${words[@]+"${words[@]}"}; do
+    case "$word" in
+      -*) die "extra-packages takes package names, not options: '${word}'" ;;
+    esac
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Decide what to install. Sets PKG_MANAGER and PACKAGES.
 # ---------------------------------------------------------------------------
@@ -150,12 +180,19 @@ apt_alsa_fix() {
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
+# apt options for flaky mirrors: an Ubuntu mirror has hung apt-get update for
+# twenty minutes in CI. A 30-second connect/read timeout and three retries turn
+# that into a quick retry, or a failure the job reports, instead of a stall.
+readonly APT_NET_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+
 install_packages() {
+  local -a apt_net
+  read -r -a apt_net <<<"$APT_NET_OPTS"
   case "$PKG_MANAGER" in
     apt)
       if is_true "${INPUT_APT_UPDATE:-true}"; then
         log "Updating the apt package index..."
-        as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get "${apt_net[@]}" update -qq
       fi
       apt_alsa_fix
       ;;
@@ -164,7 +201,7 @@ install_packages() {
   read -r -a pkgs <<<"$PACKAGES"
   log "Installing: ${PACKAGES}"
   case "$PKG_MANAGER" in
-    apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkgs[@]}" ;;
+    apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get "${apt_net[@]}" install -y -qq --no-install-recommends "${pkgs[@]}" ;;
     dnf) as_root dnf install -y -q "${pkgs[@]}" ;;
     pacman) as_root pacman -Sy --noconfirm --needed "${pkgs[@]}" ;;
     apk) as_root apk add --no-cache "${pkgs[@]}" ;;
@@ -177,6 +214,7 @@ install_packages() {
 # Main
 # ---------------------------------------------------------------------------
 main() {
+  validate_inputs
   PKG_MANAGER=""
   if [ "${RUNNER_OS:-}" = "Linux" ]; then
     detect_package_manager
